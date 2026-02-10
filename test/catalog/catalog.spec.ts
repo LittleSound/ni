@@ -168,4 +168,39 @@ describe('resolveCatalogInstallArgs', () => {
     const args = await resolveCatalogInstallArgs('bun', ['react'], { cwd, programmatic: true })
     expect(args).toEqual(['react@catalog:frontend'])
   })
+
+  it('preserves yaml formatting for yarn catalogs', async () => {
+    ;(process.stdout as any).isTTY = true
+    vi.mocked(prompts).mockResolvedValueOnce({ catalog: 'frontend' })
+    vi.mocked(fetchNpmLatestVersion).mockResolvedValue('19.0.0')
+
+    const cwd = await createFixture([
+      {
+        path: 'package.json',
+        content: JSON.stringify({ name: 'root' }, null, 2),
+      },
+      {
+        path: '.yarnrc.yml',
+        content: [
+          'nodeLinker: node-modules',
+          '',
+          'enableGlobalCache: true',
+          '',
+          'catalogs:',
+          '  frontend: {}',
+          '  tooling: {}',
+          '',
+        ].join('\n'),
+      },
+    ])
+
+    const args = await resolveCatalogInstallArgs('yarn@berry', ['react'], { cwd })
+    expect(args).toEqual(['react@catalog:frontend'])
+
+    const yarnrc = await readFile(path.join(cwd, '.yarnrc.yml'), 'utf-8')
+    expect(yarnrc).toContain('react: ^19.0.0')
+    expect(yarnrc).toContain('nodeLinker: node-modules')
+    expect(yarnrc).toContain('enableGlobalCache: true')
+    expect(yarnrc).toMatch(/nodeLinker: node-modules\n\nenableGlobalCache/)
+  })
 })

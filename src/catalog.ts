@@ -342,9 +342,14 @@ async function loadBunCatalogWorkspace(cwd?: string): Promise<CatalogWorkspace |
   return workspace
 }
 
+/**
+ * Load catalog workspace from generic YAML config files (e.g., .yarnrc.yml).
+ * Uses YAML.parseDocument to preserve original formatting, comments, and whitespace.
+ */
 async function loadGenericYamlCatalogWorkspace(configPath: string): Promise<CatalogWorkspace | undefined> {
   const raw = await readFile(configPath, 'utf-8')
-  const parsed = (YAML.parse(raw) ?? {}) as Record<string, unknown>
+  const document = YAML.parseDocument(raw)
+  const parsed = (document.toJSON() ?? {}) as Record<string, unknown>
   const defaultCatalog = toStringMap(parsed.catalog)
   const namedCatalogs = toNestedStringMap(parsed.catalogs)
   const hasDefaultCatalog = isRecord(parsed.catalog)
@@ -358,12 +363,14 @@ async function loadGenericYamlCatalogWorkspace(configPath: string): Promise<Cata
     defaultCatalog,
     namedCatalogs,
     save: async () => {
-      await writeFile(configPath, YAML.stringify(parsed), 'utf-8')
+      const singleQuote = raw.split('\'').length >= raw.split('"').length
+      await writeFile(configPath, document.toString({ singleQuote }), 'utf-8')
     },
     setCatalogSpec: (catalog: string, packageName: string, specifier: string) => {
       if (catalog === DEFAULT_CATALOG_NAME) {
         const target = ensureRecord(parsed, 'catalog')
         target[packageName] = specifier
+        setDocumentPath(document, ['catalog', packageName], specifier)
         defaultCatalog[packageName] = specifier
         workspace.hasDefaultCatalog = true
         return
@@ -372,6 +379,7 @@ async function loadGenericYamlCatalogWorkspace(configPath: string): Promise<Cata
       const catalogGroup = ensureRecord(parsed, 'catalogs')
       const target = ensureRecord(catalogGroup, catalog)
       target[packageName] = specifier
+      setDocumentPath(document, ['catalogs', catalog, packageName], specifier)
       const catalogMap = namedCatalogs[catalog] ||= {}
       catalogMap[packageName] = specifier
     },
@@ -536,6 +544,67 @@ function ensureRecord(target: Record<string, unknown>, key: string): Record<stri
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Set a value in a YAML Document while preserving original formatting.
+ *
+ * Unlike YAML.stringify which reformats the entire document, this directly
+ * manipulates the AST to update or insert values while keeping:
+ * - Original whitespace and indentation
+ * - Comments
+ * - Quote style
+ * - Key ordering (new keys inserted in alphabetical order)
+ *
+ * Similar approach to pnpm-workspace-yaml's setPath implementation.
+ */
+function setDocumentPath(document: YAML.Document, path: string[], value: string): void {
+  let map = path.length === 1 ? document.contents : document.getIn(path.slice(0, -1))
+
+  if (!map || !YAML.isMap(map)) {
+    const newMap = document.createNode({}) as YAML.YAMLMap
+    if (path.length > 1)
+      document.setIn(path.slice(0, -1), newMap)
+    else
+      document.contents = newMap as any
+    map = newMap
+  }
+
+  const key = path[path.length - 1]
+  const items = (map as YAML.YAMLMap).items
+  const existingPair = items.find((item) => {
+    if (!YAML.isPair(item))
+      return false
+    const itemKey = YAML.isScalar(item.key) ? item.key.value : item.key
+    return itemKey === key
+  })
+
+  if (existingPair && YAML.isPair(existingPair)) {
+    if (YAML.isScalar(existingPair.value)) {
+      if (existingPair.value.value !== value)
+        existingPair.value.value = value
+    }
+    else {
+      existingPair.value = value
+    }
+  }
+  else {
+    const keys = items
+      .filter(item => YAML.isPair(item))
+      .map((item) => {
+        const pair = item as YAML.Pair
+        return YAML.isScalar(pair.key) ? String(pair.key.value) : String(pair.key)
+      })
+
+    let index = 0
+    for (; index < keys.length; index++) {
+      if (keys[index].localeCompare(key) > 0)
+        break
+    }
+
+    const newPair = new YAML.Pair(key, value)
+    items.splice(index, 0, newPair)
+  }
 }
 
 function findUp(cwd: string, filename: string): string | undefined {
