@@ -71,9 +71,6 @@ export async function runNiCommand(agent: Agent, args: string[], ctx?: RunnerCon
 
     args = exclude(args, '-d', '-p', '-i')
 
-    /**
-     * Yarn and Bun do not support peer installation flag in this workflow.
-     */
     const canInstallPeers = ['npm', 'pnpm'].includes(agent)
 
     const { mode } = await prompts({
