@@ -64,6 +64,27 @@ describe('resolveCatalogInstallArgs', () => {
     expect(prompts).not.toHaveBeenCalled()
   })
 
+  it('maps default catalog to catalog:default', async () => {
+    const cwd = await createFixture([
+      {
+        path: 'package.json',
+        content: JSON.stringify({ name: 'root' }, null, 2),
+      },
+      {
+        path: 'pnpm-workspace.yaml',
+        content: [
+          'packages: []',
+          'catalog:',
+          '  react: ^19.0.0',
+          '',
+        ].join('\n'),
+      },
+    ])
+
+    const args = await resolveCatalogInstallArgs('pnpm', ['react'], { cwd, programmatic: true })
+    expect(args).toEqual(['react@catalog:default'])
+  })
+
   it('prefers workspace protocol for workspace packages', async () => {
     const cwd = await createFixture([
       {
@@ -87,6 +108,62 @@ describe('resolveCatalogInstallArgs', () => {
 
     const args = await resolveCatalogInstallArgs('pnpm', ['@acme/shared'], { cwd, programmatic: true })
     expect(args).toEqual(['@acme/shared@workspace:*'])
+  })
+
+  it('respects workspace patterns instead of scanning all package.json files', async () => {
+    const cwd = await createFixture([
+      {
+        path: 'package.json',
+        content: JSON.stringify({ name: 'root' }, null, 2),
+      },
+      {
+        path: 'packages/shared/package.json',
+        content: JSON.stringify({ name: '@acme/shared' }, null, 2),
+      },
+      {
+        path: 'examples/demo/package.json',
+        content: JSON.stringify({ name: '@acme/demo' }, null, 2),
+      },
+      {
+        path: 'pnpm-workspace.yaml',
+        content: [
+          'packages:',
+          '  - packages/*',
+          'catalog: {}',
+          '',
+        ].join('\n'),
+      },
+    ])
+
+    const args = await resolveCatalogInstallArgs('pnpm', ['@acme/demo'], { cwd, programmatic: true })
+    expect(args).toEqual(['@acme/demo'])
+  })
+
+  it('does not rewrite non-package install targets', async () => {
+    const cwd = await createFixture([
+      {
+        path: 'package.json',
+        content: JSON.stringify({ name: 'root' }, null, 2),
+      },
+      {
+        path: 'pnpm-workspace.yaml',
+        content: [
+          'packages: []',
+          'catalogs:',
+          '  frontend:',
+          '    react: ^19.0.0',
+          '',
+        ].join('\n'),
+      },
+    ])
+
+    const args = await resolveCatalogInstallArgs(
+      'pnpm',
+      ['./local.tgz', 'file:../pkg', 'npm:foo', 'react'],
+      { cwd, programmatic: true },
+    )
+
+    expect(args).toEqual(['./local.tgz', 'file:../pkg', 'npm:foo', 'react@catalog:frontend'])
   })
 
   it('prompts for catalog, writes entry, and rewrites dependency', async () => {
@@ -145,6 +222,34 @@ describe('resolveCatalogInstallArgs', () => {
     const args = await resolveCatalogInstallArgs('pnpm', ['eslint'], { cwd, programmatic: true })
     expect(args).toEqual(['eslint'])
     expect(prompts).not.toHaveBeenCalled()
+  })
+
+  it('warns when resolving npm latest version fails after catalog selection', async () => {
+    ;(process.stdout as any).isTTY = true
+    vi.mocked(prompts).mockResolvedValueOnce({ catalog: 'frontend' })
+    vi.mocked(fetchNpmLatestVersion).mockResolvedValue(undefined)
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    const cwd = await createFixture([
+      {
+        path: 'package.json',
+        content: JSON.stringify({ name: 'root' }, null, 2),
+      },
+      {
+        path: 'pnpm-workspace.yaml',
+        content: [
+          'packages: []',
+          'catalogs:',
+          '  frontend: {}',
+          '  tooling: {}',
+          '',
+        ].join('\n'),
+      },
+    ])
+
+    const args = await resolveCatalogInstallArgs('pnpm', ['eslint'], { cwd })
+    expect(args).toEqual(['eslint'])
+    expect(warnSpy).toHaveBeenCalledTimes(1)
   })
 
   it('supports bun catalogs from package.json workspaces', async () => {

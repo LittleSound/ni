@@ -1,15 +1,12 @@
-import type { Agent } from 'package-manager-detector'
-import type { RunnerContext } from '../../src'
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import prompts from '@posva/prompts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CatalogResolutionCancelled, resolveCatalogInstallArgs } from '../../src/catalog'
+import { runNiCommand } from '../../src/commands/niRunner'
 import { fetchNpmLatestVersion, fetchNpmPackages } from '../../src/fetch'
-import { parseNi, serializeCommand } from '../../src/parse'
-import { exclude } from '../../src/utils'
+import { serializeCommand } from '../../src/parse'
 
 vi.mock('@posva/prompts')
 vi.mock('../../src/fetch')
@@ -29,9 +26,7 @@ describe('interactive mode - Ctrl+C cancellation', () => {
     process.stdout.isTTY = originalIsTTY
   })
 
-  async function createFixture(
-    files: Array<{ path: string, content: string }>,
-  ): Promise<string> {
+  async function createFixture(files: Array<{ path: string, content: string }>): Promise<string> {
     const cwd = await mkdtemp(path.join(tmpdir(), 'ni-interactive-'))
     for (const file of files) {
       const target = path.join(cwd, file.path)
@@ -41,114 +36,17 @@ describe('interactive mode - Ctrl+C cancellation', () => {
     return cwd
   }
 
-  async function niRunner(agent: Agent, args: string[], ctx?: RunnerContext) {
-    const isInteractive = args[0] === '-i'
-
-    if (isInteractive) {
-      let fetchPattern: string
-
-      if (args[1] && !args[1].startsWith('-')) {
-        fetchPattern = args[1]
-      }
-      else {
-        const { pattern } = await prompts({
-          type: 'text',
-          name: 'pattern',
-          message: 'search for package',
-        })
-
-        fetchPattern = pattern
-      }
-
-      if (!fetchPattern) {
-        process.exitCode = 1
-        return
-      }
-
-      const packages = await fetchNpmPackages(fetchPattern)
-
-      if (!packages.length) {
-        console.error('No results found')
-        process.exitCode = 1
-        return
-      }
-
-      const { dependency } = await prompts({
-        type: 'autocomplete',
-        name: 'dependency',
-        choices: packages,
-        instructions: false,
-        message: 'choose a package to install',
-        limit: 15,
-      })
-
-      if (!dependency) {
-        process.exitCode = 1
-        return
-      }
-
-      args = exclude(args, '-d', '-p', '-i')
-
-      const canInstallPeers = ['npm', 'pnpm'].includes(agent)
-
-      const { mode } = await prompts({
-        type: 'select',
-        name: 'mode',
-        message: `install ${dependency.name} as`,
-        choices: [
-          {
-            title: 'prod',
-            value: '',
-            selected: true,
-          },
-          {
-            title: 'dev',
-            value: '-D',
-          },
-          {
-            title: `peer`,
-            value: '--save-peer',
-            disabled: !canInstallPeers,
-          },
-        ],
-      })
-
-      if (mode === undefined) {
-        process.exitCode = 1
-        return
-      }
-
-      args.push(dependency.name)
-      if (mode)
-        args.push(mode)
-    }
-
-    try {
-      args = await resolveCatalogInstallArgs(agent, args, ctx)
-    }
-    catch (error) {
-      if (error instanceof CatalogResolutionCancelled) {
-        process.exitCode = 1
-        return
-      }
-
-      throw error
-    }
-
-    return parseNi(agent, args, ctx)
-  }
-
   it('should exit gracefully when user cancels package selection with Ctrl+C', async () => {
     vi.mocked(prompts)
-      .mockResolvedValueOnce({ pattern: 'react' }) // First prompt: search pattern
-      .mockResolvedValueOnce({ dependency: undefined }) // Second prompt: cancelled with Ctrl+C
+      .mockResolvedValueOnce({ pattern: 'react' })
+      .mockResolvedValueOnce({ dependency: undefined })
 
     vi.mocked(fetchNpmPackages).mockResolvedValue([
       { title: 'react', value: 'react' },
       { title: 'react-dom', value: 'react-dom' },
     ])
 
-    const result = await niRunner('npm', ['-i'])
+    const result = await runNiCommand('npm', ['-i'])
 
     expect(process.exitCode).toBe(1)
     expect(result).toBeUndefined()
@@ -156,15 +54,15 @@ describe('interactive mode - Ctrl+C cancellation', () => {
 
   it('should exit gracefully when user cancels installation mode selection with Ctrl+C', async () => {
     vi.mocked(prompts)
-      .mockResolvedValueOnce({ pattern: 'react' }) // First prompt: search pattern
-      .mockResolvedValueOnce({ dependency: { name: 'react', value: 'react' } }) // Second prompt: select package
-      .mockResolvedValueOnce({ mode: undefined }) // Third prompt: cancelled with Ctrl+C
+      .mockResolvedValueOnce({ pattern: 'react' })
+      .mockResolvedValueOnce({ dependency: { name: 'react', value: 'react' } })
+      .mockResolvedValueOnce({ mode: undefined })
 
     vi.mocked(fetchNpmPackages).mockResolvedValue([
       { title: 'react', value: 'react' },
     ])
 
-    const result = await niRunner('npm', ['-i'])
+    const result = await runNiCommand('npm', ['-i'])
 
     expect(process.exitCode).toBe(1)
     expect(result).toBeUndefined()
@@ -172,9 +70,9 @@ describe('interactive mode - Ctrl+C cancellation', () => {
 
   it('should exit gracefully when user cancels initial search pattern with Ctrl+C', async () => {
     vi.mocked(prompts)
-      .mockResolvedValueOnce({ pattern: undefined }) // First prompt: cancelled with Ctrl+C
+      .mockResolvedValueOnce({ pattern: undefined })
 
-    const result = await niRunner('npm', ['-i'])
+    const result = await runNiCommand('npm', ['-i'])
 
     expect(process.exitCode).toBe(1)
     expect(result).toBeUndefined()
@@ -200,16 +98,21 @@ describe('interactive mode - Ctrl+C cancellation', () => {
       {
         path: 'pnpm-workspace.yaml',
         content: [
-          'packages: []',
+          'packages:',
+          '  - packages/*',
           'catalogs:',
           '  frontend: {}',
           '  tooling: {}',
           '',
         ].join('\n'),
       },
+      {
+        path: 'packages/foo/package.json',
+        content: JSON.stringify({ name: '@acme/foo' }, null, 2),
+      },
     ])
 
-    const result = await niRunner('pnpm', ['-i'], { cwd })
+    const result = await runNiCommand('pnpm', ['-i'], { cwd })
     expect(process.exitCode).toBe(0)
     expect(serializeCommand(result)).toBe('pnpm add react@catalog:frontend')
   })

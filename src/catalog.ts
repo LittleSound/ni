@@ -43,6 +43,7 @@ interface StringMap {
 
 interface CatalogWorkspace {
   root: string
+  workspacePatterns: string[]
   hasDefaultCatalog: boolean
   defaultCatalog: StringMap
   namedCatalogs: Record<string, StringMap>
@@ -74,7 +75,7 @@ export class CatalogResolutionCancelled extends Error {
  * Parse a dependency token into package name and explicit specifier.
  *
  * This keeps support for scoped packages and compound specifiers such as
- * `npm:foo@1`, where splitting at the last meaningful `@` is required.
+ * `npm:foo@1`, where splitting at the package/version boundary is required.
  */
 export function parseSpec(raw: string): ParsedSpec {
   const value = raw.trim()
@@ -97,10 +98,10 @@ export function parseSpec(raw: string): ParsedSpec {
 }
 
 /**
- * Resolve install arguments to prefer workspace and catalog protocols.
+ * Rewrite install args with workspace/catalog protocol when safely applicable.
  *
- * The logic is intentionally conservative: when arguments are not safely
- * interpretable as plain install specs, it falls back to the original args.
+ * The flow intentionally degrades to the original args for unknown CLI shapes,
+ * so catalog integration never breaks existing install commands.
  */
 export async function resolveCatalogInstallArgs(
   agent: Agent,
@@ -121,7 +122,7 @@ export async function resolveCatalogInstallArgs(
   if (!workspace)
     return args
 
-  const workspacePackages = await loadWorkspacePackageNames(workspace.root)
+  const workspacePackages = await loadWorkspacePackageNames(workspace)
   const canPrompt = shouldPrompt(ctx)
   let lastSelectedCatalog: string | undefined
   let hasCatalogChanges = false
@@ -152,8 +153,10 @@ export async function resolveCatalogInstallArgs(
     const existingVersion = getCatalogEntry(workspace, catalog, dependency.name)
     if (!existingVersion) {
       const latest = await fetchNpmLatestVersion(dependency.name)
-      if (!latest)
+      if (!latest) {
+        warnCatalogResolveFailed(dependency.name, ctx)
         continue
+      }
       workspace.setCatalogSpec(catalog, dependency.name, `^${latest}`)
       hasCatalogChanges = true
     }
@@ -168,8 +171,8 @@ export async function resolveCatalogInstallArgs(
 }
 
 /**
- * Keep catalog resolution limited to explicit add flows and avoid mutating
- * install/frozen/global commands that should preserve existing behavior.
+ * Keep catalog resolution limited to add flows and avoid mutating install-only
+ * operations that should preserve original ni behavior.
  */
 function isAddCommand(args: string[]): boolean {
   if (args.length === 0)
@@ -184,10 +187,10 @@ function isAddCommand(args: string[]): boolean {
 }
 
 /**
- * Extract install specs only when every flag is a known boolean switch.
+ * Collect add targets only when all options are known boolean flags.
  *
- * This avoids misclassifying option values like `--filter foo` as package
- * names, which would lead to incorrect catalog rewrites.
+ * Unknown option/value pairs disable catalog processing for the full command to
+ * avoid mistaking option values for dependency names.
  */
 function splitInstallArgs(args: string[]): SplitArgsResult {
   const dependencies: ParsedArgSpec[] = []
@@ -206,6 +209,9 @@ function splitInstallArgs(args: string[]): SplitArgsResult {
     if (!parsed.name)
       return { safe: false, dependencies: [] }
 
+    if (!parsed.specifier && !isCatalogResolvablePackageName(parsed.name))
+      continue
+
     dependencies.push({
       index,
       ...parsed,
@@ -215,12 +221,48 @@ function splitInstallArgs(args: string[]): SplitArgsResult {
   return { safe: true, dependencies }
 }
 
+/**
+ * Restrict rewrites to canonical npm package names.
+ *
+ * This skips paths, tarballs, URLs and other non-package install targets that
+ * are valid for add commands but incompatible with catalog/workspace protocol.
+ */
+function isCatalogResolvablePackageName(name: string): boolean {
+  if (!name)
+    return false
+
+  if (name.startsWith('@')) {
+    const match = name.match(/^@([^/]+)\/([^/]+)$/)
+    if (!match)
+      return false
+    return isValidPackageSegment(match[1]) && isValidPackageSegment(match[2])
+  }
+
+  return isValidPackageSegment(name)
+}
+
+function isValidPackageSegment(segment: string): boolean {
+  if (!segment)
+    return false
+  if (segment.startsWith('.') || segment.startsWith('_'))
+    return false
+  if (/[A-Z]/.test(segment))
+    return false
+  return /^[a-z0-9][a-z0-9._-]*$/.test(segment)
+}
+
 function shouldPrompt(ctx?: RunnerContext): boolean {
   if (ctx?.programmatic)
     return false
   if (process.env.CI)
     return false
   return Boolean(process.stdout?.isTTY)
+}
+
+function warnCatalogResolveFailed(packageName: string, ctx?: RunnerContext): void {
+  if (ctx?.programmatic)
+    return
+  console.warn(`[ni] Failed to resolve latest version for "${packageName}" from npm. Skipped catalog assignment.`)
 }
 
 async function loadCatalogWorkspace(agent: Agent, cwd?: string): Promise<CatalogWorkspace | undefined> {
@@ -237,6 +279,7 @@ async function loadPnpmCatalogWorkspace(cwd?: string): Promise<CatalogWorkspace 
   const configPath = findUp(cwd ?? process.cwd(), 'pnpm-workspace.yaml')
   if (!configPath)
     return undefined
+
   const raw = await readFile(configPath, 'utf-8')
   const { parsePnpmWorkspaceYaml } = await import('pnpm-workspace-yaml')
   const workspaceYaml = parsePnpmWorkspaceYaml(raw)
@@ -250,6 +293,7 @@ async function loadPnpmCatalogWorkspace(cwd?: string): Promise<CatalogWorkspace 
 
   const workspace: CatalogWorkspace = {
     root: dirname(configPath),
+    workspacePatterns: toStringArray(workspaceJson.packages),
     hasDefaultCatalog,
     defaultCatalog,
     namedCatalogs,
@@ -258,6 +302,7 @@ async function loadPnpmCatalogWorkspace(cwd?: string): Promise<CatalogWorkspace 
     },
     setCatalogSpec: (catalog: string, packageName: string, specifier: string) => {
       workspaceYaml.setPackage(catalog, packageName, specifier)
+
       if (catalog === DEFAULT_CATALOG_NAME) {
         defaultCatalog[packageName] = specifier
         workspace.hasDefaultCatalog = true
@@ -276,7 +321,10 @@ async function loadYarnCatalogWorkspace(cwd?: string): Promise<CatalogWorkspace 
   const configPath = findUp(cwd ?? process.cwd(), '.yarnrc.yml')
   if (!configPath)
     return undefined
-  return loadGenericYamlCatalogWorkspace(configPath)
+
+  const root = dirname(configPath)
+  const packageJson = await readJsonFile(join(root, 'package.json'))
+  return loadGenericYamlCatalogWorkspace(configPath, getWorkspacePatterns(packageJson))
 }
 
 async function loadBunCatalogWorkspace(cwd?: string): Promise<CatalogWorkspace | undefined> {
@@ -298,6 +346,7 @@ async function loadBunCatalogWorkspace(cwd?: string): Promise<CatalogWorkspace |
 
   const workspace: CatalogWorkspace = {
     root: dirname(rootPackagePath),
+    workspacePatterns: getWorkspacePatterns(packageJson),
     hasDefaultCatalog,
     defaultCatalog,
     namedCatalogs,
@@ -343,10 +392,13 @@ async function loadBunCatalogWorkspace(cwd?: string): Promise<CatalogWorkspace |
 }
 
 /**
- * Load catalog workspace from generic YAML config files (e.g., .yarnrc.yml).
- * Uses YAML.parseDocument to preserve original formatting, comments, and whitespace.
+ * Load catalog workspace from generic YAML config files (e.g. `.yarnrc.yml`)
+ * while preserving original formatting and comments.
  */
-async function loadGenericYamlCatalogWorkspace(configPath: string): Promise<CatalogWorkspace | undefined> {
+async function loadGenericYamlCatalogWorkspace(
+  configPath: string,
+  workspacePatterns: string[],
+): Promise<CatalogWorkspace | undefined> {
   const raw = await readFile(configPath, 'utf-8')
   const document = YAML.parseDocument(raw)
   const parsed = (document.toJSON() ?? {}) as Record<string, unknown>
@@ -359,6 +411,7 @@ async function loadGenericYamlCatalogWorkspace(configPath: string): Promise<Cata
 
   const workspace: CatalogWorkspace = {
     root: dirname(configPath),
+    workspacePatterns,
     hasDefaultCatalog,
     defaultCatalog,
     namedCatalogs,
@@ -388,22 +441,31 @@ async function loadGenericYamlCatalogWorkspace(configPath: string): Promise<Cata
   return workspace
 }
 
-async function loadWorkspacePackageNames(root: string): Promise<Set<string>> {
-  const packageJsonPaths = globSync('**/package.json', {
-    ignore: IGNORE_PATHS,
-    cwd: root,
-    onlyFiles: true,
-    dot: false,
-    expandDirectories: false,
-  })
+/**
+ * Resolve workspace package names from manager-defined workspace patterns.
+ *
+ * Avoiding full-repo scans prevents accidental `workspace:*` rewrites for
+ * packages outside the configured workspace graph.
+ */
+async function loadWorkspacePackageNames(workspace: CatalogWorkspace): Promise<Set<string>> {
+  if (!workspace.workspacePatterns.length)
+    return new Set<string>()
+
+  const packageJsonPaths = globSync(
+    workspace.workspacePatterns.map(toPackageJsonGlob),
+    {
+      ignore: IGNORE_PATHS,
+      cwd: workspace.root,
+      onlyFiles: true,
+      dot: false,
+      expandDirectories: false,
+    },
+  )
 
   const names = new Set<string>()
   for (const relativePath of packageJsonPaths) {
-    const path = join(root, relativePath)
-    const json = await readJsonFile(path)
-    if (!json)
-      continue
-    if (typeof json.name === 'string')
+    const json = await readJsonFile(join(workspace.root, relativePath))
+    if (json && typeof json.name === 'string')
       names.add(json.name)
   }
 
@@ -452,7 +514,6 @@ async function promptSelectCatalog(
 
   if (catalog === undefined)
     throw new CatalogResolutionCancelled()
-
   if (catalog === SKIP_CATALOG_VALUE)
     return undefined
 
@@ -471,21 +532,20 @@ async function promptSelectCatalog(
 }
 
 function listCatalogNames(workspace: CatalogWorkspace): string[] {
-  const catalogNames = new Set<string>()
+  const names = new Set<string>()
   if (workspace.hasDefaultCatalog)
-    catalogNames.add(DEFAULT_CATALOG_NAME)
+    names.add(DEFAULT_CATALOG_NAME)
   Object.keys(workspace.namedCatalogs)
     .sort()
-    .forEach(name => catalogNames.add(name))
-  return [...catalogNames]
+    .forEach(name => names.add(name))
+  return [...names]
 }
 
 function findCatalogForPackage(workspace: CatalogWorkspace, packageName: string): string | undefined {
   if (workspace.defaultCatalog[packageName])
     return DEFAULT_CATALOG_NAME
 
-  const names = Object.keys(workspace.namedCatalogs).sort()
-  for (const name of names) {
+  for (const name of Object.keys(workspace.namedCatalogs).sort()) {
     if (workspace.namedCatalogs[name]?.[packageName])
       return name
   }
@@ -506,8 +566,6 @@ function formatSpec(name: string, specifier: string): string {
 }
 
 function toCatalogReference(catalog: string): string {
-  if (catalog === DEFAULT_CATALOG_NAME)
-    return 'catalog:'
   return `catalog:${catalog}`
 }
 
@@ -530,10 +588,35 @@ function toNestedStringMap(value: unknown): Record<string, StringMap> {
   const result: Record<string, StringMap> = {}
   for (const [key, nested] of Object.entries(value)) {
     const entry = toStringMap(nested)
-    if (Object.keys(entry).length > 0 || isRecord(nested))
+    if (Object.keys(entry).length || isRecord(nested))
       result[key] = entry
   }
   return result
+}
+
+function toStringArray(value: unknown): string[] {
+  if (!Array.isArray(value))
+    return []
+  return value.filter((item): item is string => typeof item === 'string' && item.length > 0)
+}
+
+function getWorkspacePatterns(packageJson?: Record<string, unknown>): string[] {
+  if (!packageJson)
+    return []
+  if (Array.isArray(packageJson.workspaces))
+    return toStringArray(packageJson.workspaces)
+  if (isRecord(packageJson.workspaces))
+    return toStringArray(packageJson.workspaces.packages)
+  return []
+}
+
+function toPackageJsonGlob(pattern: string): string {
+  const isNegated = pattern.startsWith('!')
+  const rawPattern = isNegated ? pattern.slice(1) : pattern
+  const normalized = rawPattern.endsWith('/package.json')
+    ? rawPattern
+    : `${rawPattern.replace(/\/+$/, '')}/package.json`
+  return isNegated ? `!${normalized}` : normalized
 }
 
 function ensureRecord(target: Record<string, unknown>, key: string): Record<string, unknown> {
@@ -547,16 +630,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Set a value in a YAML Document while preserving original formatting.
- *
- * Unlike YAML.stringify which reformats the entire document, this directly
- * manipulates the AST to update or insert values while keeping:
- * - Original whitespace and indentation
- * - Comments
- * - Quote style
- * - Key ordering (new keys inserted in alphabetical order)
- *
- * Similar approach to pnpm-workspace-yaml's setPath implementation.
+ * Set a nested scalar inside YAML document without reformatting whole file.
  */
 function setDocumentPath(document: YAML.Document, path: string[], value: string): void {
   let map = path.length === 1 ? document.contents : document.getIn(path.slice(0, -1))
@@ -587,29 +661,27 @@ function setDocumentPath(document: YAML.Document, path: string[], value: string)
     else {
       existingPair.value = value
     }
+    return
   }
-  else {
-    const keys = items
-      .filter(item => YAML.isPair(item))
-      .map((item) => {
-        const pair = item as YAML.Pair
-        return YAML.isScalar(pair.key) ? String(pair.key.value) : String(pair.key)
-      })
 
-    let index = 0
-    for (; index < keys.length; index++) {
-      if (keys[index].localeCompare(key) > 0)
-        break
-    }
+  const keys = items
+    .filter(item => YAML.isPair(item))
+    .map((item) => {
+      const pair = item as YAML.Pair
+      return YAML.isScalar(pair.key) ? String(pair.key.value) : String(pair.key)
+    })
 
-    const newPair = new YAML.Pair(key, value)
-    items.splice(index, 0, newPair)
+  let index = 0
+  for (; index < keys.length; index++) {
+    if (keys[index].localeCompare(key) > 0)
+      break
   }
+
+  items.splice(index, 0, new YAML.Pair(key, value))
 }
 
 function findUp(cwd: string, filename: string): string | undefined {
   let current = resolve(cwd)
-
   while (true) {
     const filePath = join(current, filename)
     if (existsSync(filePath))
@@ -624,7 +696,6 @@ function findUp(cwd: string, filename: string): string | undefined {
 
 function findBunWorkspaceRoot(cwd: string): string | undefined {
   let current = resolve(cwd)
-
   while (true) {
     const packageJsonPath = join(current, 'package.json')
     if (existsSync(packageJsonPath)) {
