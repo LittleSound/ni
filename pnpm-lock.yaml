@@ -55,12 +55,18 @@ catalogs:
     package-manager-detector:
       specifier: ^1.6.0
       version: 1.6.0
+    pnpm-workspace-yaml:
+      specifier: ^1.4.3
+      version: 1.4.3
     tinyexec:
       specifier: ^1.0.2
       version: 1.0.2
     tinyglobby:
       specifier: ^0.2.15
       version: 0.2.15
+    yaml:
+      specifier: ^2.8.2
+      version: 2.8.2
   prod-inlined:
     '@posva/prompts':
       specifier: ^2.4.4
@@ -88,12 +94,18 @@ importers:
       package-manager-detector:
         specifier: catalog:prod
         version: 1.6.0
+      pnpm-workspace-yaml:
+        specifier: catalog:prod
+        version: 1.4.3
       tinyexec:
         specifier: catalog:prod
         version: 1.0.2
       tinyglobby:
         specifier: catalog:prod
         version: 0.2.15
+      yaml:
+        specifier: catalog:prod
+        version: 2.8.2
     devDependencies:
       '@antfu/eslint-config':
         specifier: catalog:dev

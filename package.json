@@ -61,8 +61,10 @@
     "ansis": "catalog:prod",
     "fzf": "catalog:prod",
     "package-manager-detector": "catalog:prod",
+    "pnpm-workspace-yaml": "catalog:prod",
     "tinyexec": "catalog:prod",
-    "tinyglobby": "catalog:prod"
+    "tinyglobby": "catalog:prod",
+    "yaml": "catalog:prod"
   },
   "devDependencies": {
     "@antfu/eslint-config": "catalog:dev",

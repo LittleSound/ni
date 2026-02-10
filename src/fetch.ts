@@ -20,6 +20,10 @@ interface NpmRegistryResponse {
   objects: { package: NpmPackage }[]
 }
 
+interface NpmLatestResponse {
+  version?: string
+}
+
 export async function fetchNpmPackages(pattern: string): Promise<Choice[]> {
   const registryLink = (pattern: string) =>
     `https://registry.npmjs.com/-/v1/search?text=${pattern}&size=35`
@@ -42,5 +46,24 @@ export async function fetchNpmPackages(pattern: string): Promise<Choice[]> {
   catch {
     console.error('Error when fetching npm registry')
     process.exit(1)
+  }
+}
+
+/**
+ * Resolve the latest published version from npm registry for a package.
+ *
+ * Returning `undefined` allows callers to gracefully fallback when network
+ * requests fail, instead of crashing the command execution flow.
+ */
+export async function fetchNpmLatestVersion(packageName: string): Promise<string | undefined> {
+  const registryLink = `https://registry.npmjs.org/${encodeURIComponent(packageName).replace(/%40/g, '@')}/latest`
+
+  try {
+    const result = await fetch(registryLink)
+      .then(res => res.json()) as NpmLatestResponse
+    return result.version
+  }
+  catch {
+    return undefined
   }
 }

@@ -3,6 +3,7 @@ import process from 'node:process'
 import prompts from '@posva/prompts'
 import c from 'ansis'
 import { Fzf } from 'fzf'
+import { CatalogResolutionCancelled, resolveCatalogInstallArgs } from '../catalog'
 import { fetchNpmPackages } from '../fetch'
 import { parseNi } from '../parse'
 import { runCli } from '../runner'
@@ -98,7 +99,21 @@ runCli(async (agent, args, ctx) => {
       return
     }
 
-    args.push(dependency.name, mode)
+    args.push(dependency.name)
+    if (mode)
+      args.push(mode)
+  }
+
+  try {
+    args = await resolveCatalogInstallArgs(agent, args, ctx)
+  }
+  catch (error) {
+    if (error instanceof CatalogResolutionCancelled) {
+      process.exitCode = 1
+      return
+    }
+
+    throw error
   }
 
   return parseNi(agent, args, ctx)
